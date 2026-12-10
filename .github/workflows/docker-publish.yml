@@ -12,73 +12,46 @@ env:
   DOCKERHUB_REGISTRY: docker.io
   IMAGE_NAME: ${{ github.repository }}
 
-# Concurrency control to prevent overlapping publishes
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # Quality checks and testing
   quality-checks:
     name: Quality Checks
     runs-on: ubuntu-latest
-
-    services:
-      docker:
-        image: docker:dind
-        options: --privileged
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: actions-rs/toolchain@v1
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable
-          override: true
+          components: clippy, rustfmt
 
-      - name: Install dependencies
+      - name: Install protobuf compiler
         run: |
-          sudo apt-get update
-          sudo apt-get install -y curl unzip
-
-          # Install protobuf compiler from official releases
           PROTOC_VERSION=25.1
           PROTOC_ZIP=protoc-${PROTOC_VERSION}-linux-x86_64.zip
-          curl -OL https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/${PROTOC_ZIP}
-          sudo unzip -o ${PROTOC_ZIP} -d /usr/local bin/protoc
-          sudo unzip -o ${PROTOC_ZIP} -d /usr/local 'include/*'
-          rm -f ${PROTOC_ZIP}
-
-          # Verify protoc installation
+          curl -fsSLO "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/${PROTOC_ZIP}"
+          sudo unzip -o "${PROTOC_ZIP}" -d /usr/local bin/protoc
+          sudo unzip -o "${PROTOC_ZIP}" -d /usr/local 'include/*'
+          rm -f "${PROTOC_ZIP}"
           protoc --version
 
       - name: Cache Rust dependencies
-        uses: actions/cache@v3
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+        uses: Swatinem/rust-cache@v2
 
-      - name: Build
+      - name: Build & Verify Protobuf
         env:
           PROTOC: /usr/local/bin/protoc
-        run: cargo build --verbose
-
-      - name: Verify protobuf compilation
-        run: |
-          echo "Verifying protobuf compilation..."
-          cargo build --verbose 2>&1 | grep -q "proto/isobox.proto" || echo "Protobuf compilation completed successfully"
+        run: cargo build
 
       - name: Run unit tests
         env:
           PROTOC: /usr/local/bin/protoc
-        run: cargo test --verbose
+        run: cargo test
 
       - name: Run clippy
         env:
@@ -95,16 +68,22 @@ jobs:
           PROTOC: /usr/local/bin/protoc
         run: make test-integration
 
-  # Test and build Docker image
-  test:
-    name: Test Docker Image
-    needs: quality-checks
-    runs-on: ubuntu-latest
-
-    services:
-      docker:
-        image: docker:dind
-        options: --privileged
+  build:
+    name: Build & Smoke (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
 
     steps:
       - name: Checkout code
@@ -113,99 +92,160 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Build test image
+      - name: Build native image for smoke test
         uses: docker/build-push-action@v5
         with:
           context: .
-          platforms: linux/amd64
+          platforms: ${{ matrix.platform }}
           push: false
           load: true
-          tags: isobox:test
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          build-args: |
-            BUILDKIT_INLINE_CACHE=1
+          tags: isobox:test-${{ matrix.arch }}
+          cache-from: type=gha,scope=isobox-${{ matrix.arch }}
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope=isobox-{0}', matrix.arch) || '' }}
 
-      - name: Run end-to-end tests
+      - name: Run end-to-end container smoke tests
         env:
           API_KEYS: "test-key-123,another-key-456"
           AUTH_TYPE: "apikey"
         run: |
-          # Start the container for testing
           docker run -d --name isobox-test \
             -p 8000:8000 \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v /tmp:/workspace \
             -e API_KEYS="test-key-123,another-key-456" \
             -e AUTH_TYPE="apikey" \
-            isobox:test
+            isobox:test-${{ matrix.arch }}
 
-          # Wait for container to start
-          sleep 10
+          trap 'docker stop isobox-test >/dev/null 2>&1 || true; docker rm -f isobox-test >/dev/null 2>&1 || true' EXIT
 
-          # Run basic API tests (without code execution)
-          echo "Testing API endpoints..."
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8000/health >/dev/null 2>&1; then
+              echo "✅ Health check passed"
+              break
+            fi
+            if [[ $i -eq 30 ]]; then
+              docker logs isobox-test
+              exit 1
+            fi
+            sleep 1
+          done
 
-          # Test health endpoint
-          curl -f http://localhost:8000/health || (echo "❌ Health check failed"; exit 1)
-          echo "✅ Health check passed"
-
-          # Test API key authentication (expect 500 due to Docker-in-Docker limitations)
-          echo "Testing API authentication (expecting 500 due to execution limitations)..."
           response=$(curl -s -w "%{http_code}" -X POST http://localhost:8000/api/v1/execute \
             -H "Content-Type: application/json" \
             -H "X-API-Key: test-key-123" \
             -d '{"language": "python", "code": "print(\"test\")"}')
-
-          # Extract status code and body
           status_code="${response: -3}"
-          body="${response%???}"
-
-          if [ "$status_code" = "500" ]; then
-            echo "✅ API authentication test passed (500 expected due to execution limitations)"
-          elif [ "$status_code" = "200" ]; then
-            echo "✅ API authentication test passed (200 - execution working)"
-          else
+          if [[ "$status_code" != "500" && "$status_code" != "200" ]]; then
             echo "❌ API authentication test failed - unexpected status: $status_code"
-            echo "Response body: $body"
             exit 1
           fi
+          echo "✅ API authentication test passed ($status_code)"
 
-          # Test unsupported language (should return error but not crash)
           curl -s -X POST http://localhost:8000/api/v1/execute \
             -H "Content-Type: application/json" \
             -H "X-API-Key: test-key-123" \
-            -d '{"language": "unsupported", "code": "test"}' | grep -q "Unsupported language" || (echo "❌ Unsupported language test failed"; exit 1)
+            -d '{"language": "unsupported", "code": "test"}' | grep -q "Unsupported language"
           echo "✅ Unsupported language test passed"
 
-          # Cleanup
-          docker stop isobox-test
-          docker rm isobox-test
-
-    # Publish to GHCR (only on trusted refs)
-  publish-ghcr:
-    name: Publish to GitHub Container Registry
-    needs: [quality-checks, test]
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
       - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.GHCR_REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Push native image by digest (GHCR)
+        if: github.event_name != 'pull_request'
+        id: push-ghcr
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          push: true
+          outputs: type=image,name=${{ env.GHCR_REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=isobox-${{ matrix.arch }}
+
+      - name: Upload GHCR digest
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p /tmp/ghcr-digests
+          digest="${{ steps.push-ghcr.outputs.digest }}"
+          touch "/tmp/ghcr-digests/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: ghcr-digest-${{ matrix.arch }}
+          path: /tmp/ghcr-digests/*
+          retention-days: 1
+
+      - name: Check Docker Hub credentials
+        if: github.event_name != 'pull_request'
+        id: check-dockerhub
+        env:
+          DOCKER_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_PASS: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -n "$DOCKER_USER" && -n "$DOCKER_PASS" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to Docker Hub
+        if: github.event_name != 'pull_request' && steps.check-dockerhub.outputs.enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.DOCKERHUB_REGISTRY }}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push native image by digest (Docker Hub)
+        if: github.event_name != 'pull_request' && steps.check-dockerhub.outputs.enabled == 'true'
+        id: push-dockerhub
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          push: true
+          outputs: type=image,name=${{ secrets.DOCKERHUB_USERNAME }}/isobox,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=isobox-${{ matrix.arch }}
+
+      - name: Upload Docker Hub digest
+        if: github.event_name != 'pull_request' && steps.check-dockerhub.outputs.enabled == 'true'
+        run: |
+          mkdir -p /tmp/dh-digests
+          digest="${{ steps.push-dockerhub.outputs.digest }}"
+          touch "/tmp/dh-digests/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request' && steps.check-dockerhub.outputs.enabled == 'true'
+        with:
+          name: dh-digest-${{ matrix.arch }}
+          path: /tmp/dh-digests/*
+          retention-days: 1
+
+  publish-ghcr:
+    name: Publish multi-arch manifest (GHCR)
+    needs: [quality-checks, build]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/ghcr-digests
+          pattern: ghcr-digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.GHCR_REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v5
@@ -220,53 +260,47 @@ jobs:
             org.opencontainers.image.title=isobox
             org.opencontainers.image.description=Secure code execution API
             org.opencontainers.image.vendor=isobox
+      - name: Create multi-arch manifest
+        working-directory: /tmp/ghcr-digests
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf '${{ env.GHCR_REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:%s ' *)
 
-      - name: Build and push to GHCR
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          build-args: |
-            BUILDKIT_INLINE_CACHE=1
-
-  # Publish to Docker Hub (only on trusted refs, optional)
   publish-dockerhub:
-    name: Publish to Docker Hub
-    needs: [quality-checks, test]
+    name: Publish multi-arch manifest (Docker Hub)
+    needs: [quality-checks, build]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
       - name: Check Docker Hub credentials
-        id: check-dockerhub
+        id: check
+        env:
+          DOCKER_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_PASS: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          if [ -n "${{ secrets.DOCKERHUB_USERNAME }}" ] && [ -n "${{ secrets.DOCKERHUB_TOKEN }}" ]; then
-            echo "has-credentials=true" >> $GITHUB_OUTPUT
+          if [[ -n "$DOCKER_USER" && -n "$DOCKER_PASS" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
-            echo "has-credentials=false" >> $GITHUB_OUTPUT
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
-
+      - uses: actions/download-artifact@v4
+        if: steps.check.outputs.enabled == 'true'
+        with:
+          path: /tmp/dh-digests
+          pattern: dh-digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+        if: steps.check.outputs.enabled == 'true'
       - name: Log in to Docker Hub
-        if: steps.check-dockerhub.outputs.has-credentials == 'true'
+        if: steps.check.outputs.enabled == 'true'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.DOCKERHUB_REGISTRY }}
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-
       - name: Extract metadata
-        if: steps.check-dockerhub.outputs.has-credentials == 'true'
+        if: steps.check.outputs.enabled == 'true'
         id: meta
         uses: docker/metadata-action@v5
         with:
@@ -280,23 +314,10 @@ jobs:
             org.opencontainers.image.title=isobox
             org.opencontainers.image.description=Secure code execution API
             org.opencontainers.image.vendor=isobox
-
-      - name: Build and push to Docker Hub
-        if: steps.check-dockerhub.outputs.has-credentials == 'true'
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          build-args: |
-            BUILDKIT_INLINE_CACHE=1
-
-      - name: Skip Docker Hub notification
-        if: steps.check-dockerhub.outputs.has-credentials != 'true'
+      - name: Create multi-arch manifest
+        if: steps.check.outputs.enabled == 'true'
+        working-directory: /tmp/dh-digests
         run: |
-          echo "⚠️ Skipping Docker Hub push - credentials not configured"
-          echo "To enable Docker Hub publishing, set DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets"
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf '${{ secrets.DOCKERHUB_USERNAME }}/isobox@sha256:%s ' *)
