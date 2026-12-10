@@ -3,6 +3,8 @@
 # =============================================================================
 FROM rust:latest AS builder
 
+ARG TARGETARCH
+
 # Install build dependencies
 RUN apt-get update && apt-get install -y \
     protobuf-compiler \
@@ -10,22 +12,18 @@ RUN apt-get update && apt-get install -y \
 
 WORKDIR /app
 
-# Copy dependency files first for better caching
 COPY Cargo.toml Cargo.lock ./
-
-# Create a dummy main.rs to build dependencies
-RUN mkdir src && \
-    echo "fn main() {}" > src/main.rs && \
-    cargo build --release && \
-    rm -rf src
-
-# Copy source code and proto files
 COPY src ./src
 COPY proto ./proto
 COPY build.rs .
 
-# Build the application (this will be fast since dependencies are cached)
-RUN cargo build --release
+# Build with BuildKit cargo + target cache mounts, copying the final binary
+# out of the cache-mounted directory so COPY --from=builder sees it.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,id=isobox-target-${TARGETARCH},target=/app/target \
+    cargo build --release && \
+    cp /app/target/release/isobox /usr/local/bin/isobox
 
 # =============================================================================
 # RUNTIME STAGE - Final lightweight image
@@ -48,7 +46,7 @@ RUN useradd -r -s /bin/false isobox && \
 WORKDIR /app
 
 # Copy the binary from builder stage
-COPY --from=builder /app/target/release/isobox .
+COPY --from=builder /usr/local/bin/isobox /app/isobox
 
 # Change ownership
 RUN chown isobox:isobox /app/isobox
