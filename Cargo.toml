@@ -38,6 +38,15 @@ futures-util = "0.3"
 
 # CORS support
 actix-cors = "0.6"
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "gzip-http", "grpc-tonic", "tls-roots", "tls-ring", "trace", "metrics", "logs"] }
+opentelemetry-appender-tracing = "0.33"
+tracing = "0.1"
+tracing-opentelemetry = "0.34"
+url = "2"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "fmt"] }
+http = "1"
 
 [build-dependencies]
 tonic-build = "0.10"
