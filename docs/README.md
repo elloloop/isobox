@@ -21,6 +21,7 @@ Welcome to the IsoBox documentation! This directory contains comprehensive docum
 - **[API Documentation](../API.md)** - Complete API reference
 - **[Authentication Guide](../AUTHENTICATION.md)** - Authentication methods and setup
 - **[Configuration Guide](../CONFIGURATION.md)** - Environment variables and settings
+- **[Upgrade Notes](UPGRADE.md)** - Release changes and observability upgrade notes
 - **[Test Cases Guide](../TEST_CASES.md)** - Using test case functionality
 
 ### 📋 Project Information

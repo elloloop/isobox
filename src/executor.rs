@@ -741,7 +741,7 @@ impl DockerExecutor {
         let start_time = std::time::Instant::now();
 
         let span = tracing::info_span!(
-            target: "isobox::executor",
+            target: "isobox_otel::executor",
             "docker.run",
             otel.kind = "client",
             execution.timeout_secs = timeout_duration.as_secs_f64(),
@@ -779,7 +779,7 @@ impl DockerExecutor {
         let stdin_data = stdin_data.to_vec();
 
         let span = tracing::info_span!(
-            target: "isobox::executor",
+            target: "isobox_otel::executor",
             "docker.run",
             otel.kind = "client",
             execution.timeout_secs = timeout_duration.as_secs_f64(),
@@ -906,7 +906,7 @@ impl CodeExecutor {
         };
         let test_case_count = request.test_cases.as_ref().map_or(0, |t| t.len()) as u64;
         let span = tracing::info_span!(
-            target: "isobox::executor",
+            target: "isobox_otel::executor",
             "executor.execute",
             code.language = %metric_lang,
             execution.test_case_count = test_case_count,

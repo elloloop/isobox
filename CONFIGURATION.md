@@ -458,7 +458,30 @@ docker run -p 8000:8000 -p 50051:50051 \
 | `REDIS_URL`                 | Redis    | -                                      | Redis URL                |
 | `PORT`                      | No       | `8000`                                 | HTTP port                |
 | `GRPC_PORT`                 | No       | `50051`                                | gRPC port                |
-| `RUST_LOG`                  | No       | `info`                                 | Log level                |
+| `RUST_LOG`                  | No       | `info`                                 | Log level (wins over `OTEL_LOG_LEVEL`) |
+
+## Observability (OpenTelemetry & Prometheus)
+
+OTLP export is **off by default**. Structural JSON logs always write to `stdout`, and `/metrics` serves Prometheus text metrics. Set `OTEL_EXPORTER_OTLP_ENDPOINT` (or per-signal `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_ENDPOINT`) to an `http://` or `https://` URL to enable OTLP export. See [docs/UPGRADE.md](docs/UPGRADE.md) for the full variable list and metric/log schemas.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `OTEL_SDK_DISABLED` | `false` | Disables OTLP export even when endpoints are set |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | Base `http://` or `https://` OTLP collector URL (e.g. `https://otel.example.com:4318`) |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | unset | Overrides trace collector endpoint (`http://` or `https://`) |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | unset | Overrides metric collector endpoint (`http://` or `https://`) |
+| `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | unset | Overrides log collector endpoint (`http://` or `https://`) |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | Protocol (`http/protobuf` or `grpc`; per-signal overrides supported) |
+| `OTEL_EXPORTER_OTLP_HEADERS` | unset | Comma-separated `key=value` headers sent with OTLP requests |
+| `OTEL_TRACES_SAMPLER` | `parentbased_always_on` | Trace sampler (`always_on`, `always_off`, `traceidratio`, `parentbased_*`) |
+| `OTEL_TRACES_SAMPLER_ARG` | unset (`1.0`) | Ratio `[0.0, 1.0]` for ratio-based samplers |
+| `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | OTLP metric push interval in milliseconds |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | OTLP export timeout in milliseconds |
+| `OTEL_SERVICE_NAME` | `isobox` | OpenTelemetry service name |
+| `OTEL_SERVICE_VERSION` | `0.2.0` | OpenTelemetry service version |
+| `OTEL_LOG_LEVEL` | `info` | Fallback log level when `RUST_LOG` is unset |
+| `ISOBOX_TRACE_TRUSTED_CALLERS` | unset (none) | Comma-separated `x-calling-service` values trusted for parent trace continuation |
+| `ISOBOX_TRACE_ALL_CALLERS` | `false` | Trust all callers' incoming `traceparent` headers |
 
 ## Security Considerations
 

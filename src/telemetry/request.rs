@@ -229,7 +229,7 @@ pub fn start_request_span(
     let trusted = config.is_trusted_caller(&calling_service);
 
     let span = tracing::info_span!(
-        target: "isobox::request",
+        target: "isobox_otel::request",
         "request",
         otel.name = %method,
         otel.kind = "server",
@@ -313,7 +313,7 @@ pub fn finish_request(
     if let Some(reason) = refusal {
         span.record("refusal.reason_code", reason);
         tracing::warn!(
-            target: "isobox::audit",
+            target: "isobox_otel::audit",
             event = "refusal",
             reason_code = %reason,
             method = %method,
@@ -329,7 +329,7 @@ pub fn finish_request(
         span.record("error.type", "internal_error");
         span.record("otel.status_code", "ERROR");
         tracing::error!(
-            target: "isobox::audit",
+            target: "isobox_otel::audit",
             event = "request_error",
             cause = %cause,
             method = %method,
@@ -343,7 +343,7 @@ pub fn finish_request(
     }
 
     tracing::info!(
-        target: "isobox::access",
+        target: "isobox_otel::access",
         event = "request",
         method = %method,
         result_code = %result_code,
