@@ -1,6 +1,7 @@
 mod executor;
 mod generated;
 mod grpc;
+use isobox::telemetry;
 
 use crate::executor::{CodeExecutor, ExecuteRequest, TestCase};
 use crate::grpc::CodeExecutionServiceImpl;
@@ -401,7 +402,15 @@ async fn download_test_case(url: &str) -> Result<String, Box<dyn std::error::Err
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
-    env_logger::init_from_env(env_logger::Env::new().default_filter_or("info"));
+    let telemetry_guard = match telemetry::init_from_env() {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!(
+                "{{\"level\":\"ERROR\",\"event\":\"telemetry_init_failed\",\"cause\":\"{err}\"}}"
+            );
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, err));
+        }
+    };
 
     log::info!("Starting IsoBox server...");
 
@@ -513,7 +522,11 @@ async fn main() -> std::io::Result<()> {
                 log::error!("gRPC server error: {e}");
             }
         }
+        _ = tokio::signal::ctrl_c() => {
+            log::info!("Received shutdown signal");
+        }
     }
 
+    telemetry_guard.shutdown().await;
     Ok(())
 }

@@ -4,6 +4,7 @@
 pub mod executor;
 pub mod generated;
 pub mod grpc;
+pub mod telemetry;
 
 // Re-export commonly used types
 pub use executor::{CodeExecutor, ExecuteRequest, ExecuteResponse, ExecutionError};
