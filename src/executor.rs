@@ -740,12 +740,24 @@ impl DockerExecutor {
     ) -> Result<std::process::Output, ExecutionError> {
         let start_time = std::time::Instant::now();
 
-        let output_result = timeout(timeout_duration, async {
-            tokio::task::spawn_blocking(move || Command::new("docker").args(&docker_args).output())
+        let span = tracing::info_span!(
+            target: "isobox::executor",
+            "docker.run",
+            otel.kind = "client",
+            execution.timeout_secs = timeout_duration.as_secs_f64(),
+            execution.has_stdin = false,
+        );
+        let output_result = tracing::Instrument::instrument(
+            timeout(timeout_duration, async {
+                tokio::task::spawn_blocking(move || {
+                    Command::new("docker").args(&docker_args).output()
+                })
                 .await
                 .map_err(|e| ExecutionError::TaskJoin(e.to_string()))?
                 .map_err(|e| ExecutionError::Execution(e.to_string()))
-        })
+            }),
+            span,
+        )
         .await;
 
         match output_result {
@@ -766,32 +778,42 @@ impl DockerExecutor {
         let start_time = std::time::Instant::now();
         let stdin_data = stdin_data.to_vec();
 
-        let output_result = timeout(timeout_duration, async {
-            tokio::task::spawn_blocking(move || {
-                let mut child = Command::new("docker")
-                    .args(&docker_args)
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()
-                    .map_err(|e| ExecutionError::Execution(e.to_string()))?;
-
-                if let Some(mut stdin) = child.stdin.take() {
-                    use std::io::Write;
-                    stdin
-                        .write_all(&stdin_data)
+        let span = tracing::info_span!(
+            target: "isobox::executor",
+            "docker.run",
+            otel.kind = "client",
+            execution.timeout_secs = timeout_duration.as_secs_f64(),
+            execution.has_stdin = true,
+        );
+        let output_result = tracing::Instrument::instrument(
+            timeout(timeout_duration, async {
+                tokio::task::spawn_blocking(move || {
+                    let mut child = Command::new("docker")
+                        .args(&docker_args)
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .spawn()
                         .map_err(|e| ExecutionError::Execution(e.to_string()))?;
-                    // Close stdin to signal EOF
-                    drop(stdin);
-                }
 
-                child
-                    .wait_with_output()
-                    .map_err(|e| ExecutionError::Execution(e.to_string()))
-            })
-            .await
-            .map_err(|e| ExecutionError::TaskJoin(e.to_string()))?
-        })
+                    if let Some(mut stdin) = child.stdin.take() {
+                        use std::io::Write;
+                        stdin
+                            .write_all(&stdin_data)
+                            .map_err(|e| ExecutionError::Execution(e.to_string()))?;
+                        // Close stdin to signal EOF
+                        drop(stdin);
+                    }
+
+                    child
+                        .wait_with_output()
+                        .map_err(|e| ExecutionError::Execution(e.to_string()))
+                })
+                .await
+                .map_err(|e| ExecutionError::TaskJoin(e.to_string()))?
+            }),
+            span,
+        )
         .await;
 
         match output_result {
@@ -863,35 +885,48 @@ impl CodeExecutor {
         &self,
         request: ExecuteRequest,
     ) -> Result<ExecuteResponse, ExecutionError> {
-        let config = self
-            .language_registry
-            .get_language_config(&request.language)
-            .ok_or_else(|| ExecutionError::UnsupportedLanguage(request.language.clone()))?;
+        let test_case_count = request.test_cases.as_ref().map_or(0, |t| t.len()) as u64;
+        let span = tracing::info_span!(
+            target: "isobox::executor",
+            "executor.execute",
+            code.language = %request.language,
+            execution.test_case_count = test_case_count,
+        );
+        tracing::Instrument::instrument(
+            async move {
+                let config = self
+                    .language_registry
+                    .get_language_config(&request.language)
+                    .ok_or_else(|| ExecutionError::UnsupportedLanguage(request.language.clone()))?;
 
-        // Generate unique job ID
-        let job_id = Uuid::new_v4().to_string();
+                // Generate unique job ID
+                let job_id = Uuid::new_v4().to_string();
 
-        // Create temp directory
-        let temp_dir = FileManager::create_temp_directory(&job_id)?;
+                // Create temp directory
+                let temp_dir = FileManager::create_temp_directory(&job_id)?;
 
-        // Ensure cleanup happens even if execution fails
-        let result = if let Some(test_cases) = request.test_cases {
-            let result = self
-                .execute_with_test_cases(&temp_dir, config, &request.code, test_cases)
-                .await;
-            // Clean up temp directory after execution
-            FileManager::cleanup_temp_directory(&temp_dir);
-            result
-        } else {
-            let result = self
-                .execute_in_container(&temp_dir, config, &request.code)
-                .await;
-            // Clean up temp directory after execution
-            FileManager::cleanup_temp_directory(&temp_dir);
-            result
-        };
+                // Ensure cleanup happens even if execution fails
+                let result = if let Some(test_cases) = request.test_cases {
+                    let result = self
+                        .execute_with_test_cases(&temp_dir, config, &request.code, test_cases)
+                        .await;
+                    // Clean up temp directory after execution
+                    FileManager::cleanup_temp_directory(&temp_dir);
+                    result
+                } else {
+                    let result = self
+                        .execute_in_container(&temp_dir, config, &request.code)
+                        .await;
+                    // Clean up temp directory after execution
+                    FileManager::cleanup_temp_directory(&temp_dir);
+                    result
+                };
 
-        result
+                result
+            },
+            span,
+        )
+        .await
     }
 
     async fn execute_with_test_cases(
