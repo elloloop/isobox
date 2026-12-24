@@ -7,23 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
 ### Added
 
-- Comprehensive documentation structure
-- Container registry documentation
-- Development guide with contribution guidelines
-- Multi-authentication support documentation
-- Firebase OAuth2 integration examples
-- Real Firebase project integration (easyloops)
-- Test scripts for all authentication methods
-- Performance optimization guidelines
+- Opt-in OpenTelemetry logs, distributed traces, and metrics export via standard `OTEL_*` environment variables (off by default, `RUST_LOG` keeps precedence).
+- Structured JSON logs on `stdout` (plus OTLP push) for finished requests, fixed-reason refusals, and internal faults with privacy-safe caller IDs and 1/min collector failure throttling.
+- Prometheus `/metrics` endpoint alongside opt-in OTLP metric push using identical low-cardinality names.
+- Trusted caller trace joining via `ISOBOX_TRACE_TRUSTED_CALLERS` with trace links for untrusted callers, plus child spans for auth, cache lookup, outbound HTTP downloads/JWKS fetches, and container execution.
+- End-to-end integration test (`tests/otel_e2e_test.rs`) against a fake OTLP collector and [upgrade notes](docs/UPGRADE.md).
 
 ### Changed
 
-- Updated README.md with modern design and comprehensive information
-- Enhanced API documentation with authentication examples
-- Improved configuration documentation
-- Updated test case documentation
+- Updated [README.md](README.md), [CONFIGURATION.md](CONFIGURATION.md), and documentation index for OpenTelemetry configuration.
 
 ## [1.0.0] - 2025-01-XX
 

@@ -31,9 +31,10 @@ use opentelemetry_sdk::trace::{
 use opentelemetry_sdk::Resource;
 use serde_json::json;
 use tokio::sync::oneshot;
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, Layer};
 
 pub use config::{OtlpProtocol, TelemetryConfig, TelemetryConfigError, TraceSampler};
 
@@ -349,9 +350,15 @@ fn install_subscriber(
         .with_target(true)
         .flatten_event(true);
 
-    let otel_trace_layer =
-        tracer_provider.map(|tp| tracing_opentelemetry::layer().with_tracer(tp.tracer("isobox")));
-    let otel_log_layer = logger_provider.map(OpenTelemetryTracingBridge::new);
+    let otel_trace_layer = tracer_provider.map(|tp| {
+        tracing_opentelemetry::layer()
+            .with_tracer(tp.tracer("isobox"))
+            .with_filter(filter_fn(|meta| meta.target().starts_with("isobox_otel::")))
+    });
+    let otel_log_layer = logger_provider.map(|lp| {
+        OpenTelemetryTracingBridge::new(lp)
+            .with_filter(filter_fn(|meta| meta.target().starts_with("isobox_otel::")))
+    });
 
     let _ = tracing_subscriber::registry()
         .with(filter)

@@ -73,8 +73,9 @@ async fn authenticate_request(request: &HttpRequest) -> Result<(), HttpResponse>
 }
 
 fn authenticate_apikey(request: &HttpRequest) -> Result<(), HttpResponse> {
-    let _span = tracing::info_span!(target: "isobox::auth", "auth.verify", auth.scheme = "apikey")
-        .entered();
+    let _span =
+        tracing::info_span!(target: "isobox_otel::auth", "auth.verify", auth.scheme = "apikey")
+            .entered();
     // Get API key from header
     let api_key = request.headers().get("X-API-Key");
     if api_key.is_none() {
@@ -106,7 +107,7 @@ fn authenticate_apikey(request: &HttpRequest) -> Result<(), HttpResponse> {
 }
 
 async fn authenticate_jwt(request: &HttpRequest) -> Result<(), HttpResponse> {
-    let span = tracing::info_span!(target: "isobox::auth", "auth.verify", auth.scheme = "jwt");
+    let span = tracing::info_span!(target: "isobox_otel::auth", "auth.verify", auth.scheme = "jwt");
     async move {
         // Get JWT token from Authorization header
         let auth_header = request.headers().get("Authorization");
@@ -155,8 +156,9 @@ async fn authenticate_jwt(request: &HttpRequest) -> Result<(), HttpResponse> {
 }
 
 async fn authenticate_oauth2(request: &HttpRequest) -> Result<(), HttpResponse> {
-    let _span = tracing::info_span!(target: "isobox::auth", "auth.verify", auth.scheme = "oauth2")
-        .entered();
+    let _span =
+        tracing::info_span!(target: "isobox_otel::auth", "auth.verify", auth.scheme = "oauth2")
+            .entered();
     // Get OAuth2 token from Authorization header
     let auth_header = request.headers().get("Authorization");
     if auth_header.is_none() {
@@ -232,7 +234,7 @@ async fn validate_jwt_token(
             .to_string()
     });
     let jwks_span = tracing::info_span!(
-        target: "isobox::outbound",
+        target: "isobox_otel::outbound",
         "http.jwks_fetch",
         otel.kind = "client",
         url.sanitized = %telemetry::request::sanitize_url_label(&public_keys_url),
@@ -356,9 +358,12 @@ async fn auth_status(_request: HttpRequest) -> Result<HttpResponse> {
 }
 
 async fn dedup_stats(_executor: web::Data<Arc<CodeExecutor>>) -> Result<HttpResponse> {
-    let _span =
-        tracing::info_span!(target: "isobox::cache", "cache.dedup_lookup", cache.backend = "none")
-            .entered();
+    let _span = tracing::info_span!(
+        target: "isobox_otel::cache",
+        "cache.dedup_lookup",
+        cache.backend = "none"
+    )
+    .entered();
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "dedup_enabled": false,
         "message": "Deduplication not implemented in simplified version"
@@ -460,7 +465,7 @@ async fn execute_with_test_urls(
 
 async fn download_test_case(url: &str) -> Result<String, Box<dyn std::error::Error>> {
     let span = tracing::info_span!(
-        target: "isobox::outbound",
+        target: "isobox_otel::outbound",
         "http.download_test_case",
         otel.kind = "client",
         url.sanitized = %telemetry::request::sanitize_url_label(url),

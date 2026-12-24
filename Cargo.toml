@@ -1,6 +1,6 @@
 [package]
 name = "isobox"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Secure Code Execution API - Execute arbitrary code in isolated Docker containers"
 license = "MIT"
@@ -47,6 +47,12 @@ tracing-opentelemetry = "0.34"
 url = "2"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter", "fmt"] }
 http = "1"
+
+[dev-dependencies]
+flate2 = "1"
+opentelemetry-proto = { version = "0.33", features = ["gen-tonic-messages", "trace", "metrics", "logs"] }
+prost_otlp = { package = "prost", version = "0.14" }
+tempfile = "3"
 
 [build-dependencies]
 tonic-build = "0.10"

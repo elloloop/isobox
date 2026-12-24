@@ -114,10 +114,13 @@ cargo run
 - **[API Documentation](API.md)** - Complete API reference with examples
 - **[Authentication Guide](AUTHENTICATION.md)** - All authentication methods and configuration
 - **[Configuration Guide](CONFIGURATION.md)** - Environment variables and settings
+- **[Upgrade Notes](docs/UPGRADE.md)** - Release changes and observability upgrade notes
 - **[Test Cases Guide](TEST_CASES.md)** - How to use test case functionality
 - **[Development Guide](DEVELOPMENT.md)** - Contributing and development setup
 
 ## 🔧 Configuration
+
+See [docs/UPGRADE.md](docs/UPGRADE.md) and [CONFIGURATION.md](CONFIGURATION.md) for OpenTelemetry observability settings (`OTEL_*`, off by default), JSON stdout logging, Prometheus `/metrics`, and `ISOBOX_TRACE_TRUSTED_CALLERS`.
 
 ### Environment Variables
 
