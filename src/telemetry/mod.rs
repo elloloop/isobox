@@ -1,6 +1,7 @@
 pub mod config;
 pub mod grpc;
 pub mod http;
+pub mod metrics;
 pub mod request;
 
 use std::collections::HashMap;
@@ -164,6 +165,7 @@ impl SdkLogExporter for ThrottledLogExporter {
 
 pub struct TelemetryGuard {
     config: Arc<TelemetryConfig>,
+    metrics: Arc<metrics::TelemetryMetrics>,
     tracer_provider: Option<SdkTracerProvider>,
     meter_provider: Option<SdkMeterProvider>,
     logger_provider: Option<SdkLoggerProvider>,
@@ -177,6 +179,10 @@ impl TelemetryGuard {
 
     pub fn config_arc(&self) -> Arc<TelemetryConfig> {
         Arc::clone(&self.config)
+    }
+
+    pub fn metrics_arc(&self) -> Arc<metrics::TelemetryMetrics> {
+        Arc::clone(&self.metrics)
     }
 
     pub fn throttle(&self) -> &Arc<ErrorThrottle> {
@@ -313,9 +319,15 @@ pub fn init_with_config(
         install_subscriber(&config, tracer_provider.as_ref(), logger_provider.as_ref());
     }
 
+    let metrics = match meter_provider.as_ref() {
+        Some(mp) => Arc::new(metrics::TelemetryMetrics::from_meter_provider(mp)),
+        None => Arc::new(metrics::TelemetryMetrics::from_global()),
+    };
+
     let config = Arc::new(config);
     Ok(TelemetryGuard {
         config,
+        metrics,
         tracer_provider,
         meter_provider,
         logger_provider,

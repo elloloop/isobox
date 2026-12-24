@@ -331,6 +331,14 @@ async fn health_check() -> Result<HttpResponse> {
     })))
 }
 
+async fn metrics_endpoint(
+    metrics: web::Data<Arc<telemetry::metrics::TelemetryMetrics>>,
+) -> Result<HttpResponse> {
+    Ok(HttpResponse::Ok()
+        .content_type("text/plain; version=0.0.4; charset=utf-8")
+        .body(metrics.render_prometheus()))
+}
+
 async fn auth_status(_request: HttpRequest) -> Result<HttpResponse> {
     let auth_enabled = std::env::var("AUTH_ENABLED")
         .unwrap_or_else(|_| "true".to_string())
@@ -508,8 +516,11 @@ async fn main() -> std::io::Result<()> {
         log::info!("JWT audience: {audience}");
     }
 
+    let telemetry_config = telemetry_guard.config_arc();
+    let metrics = telemetry_guard.metrics_arc();
+
     // Create executor without deduplication
-    let executor = Arc::new(CodeExecutor::new());
+    let executor = Arc::new(CodeExecutor::new().with_metrics(metrics.clone()));
 
     // Check if Docker is available
     match std::process::Command::new("docker")
@@ -544,13 +555,12 @@ async fn main() -> std::io::Result<()> {
     log::info!("HTTP server starting on {bind_address}");
     log::info!("gRPC server starting on {grpc_address}");
 
-    let telemetry_config = telemetry_guard.config_arc();
-
     // Create gRPC service
     let grpc_service = CodeExecutionServiceImpl::new_with_telemetry(
         executor.clone(),
         None,
         telemetry_config.clone(),
+        Some(metrics.clone()),
     );
 
     // Start gRPC server in a separate task
@@ -566,11 +576,14 @@ async fn main() -> std::io::Result<()> {
 
     // Start HTTP server
     let http_telemetry_config = telemetry_config.clone();
+    let http_metrics = metrics.clone();
     let http_handle = HttpServer::new(move || {
         App::new()
             .app_data(web::Data::new(executor.clone()))
+            .app_data(web::Data::new(http_metrics.clone()))
             .wrap(telemetry::http::OtelHttpMiddleware::new(
                 http_telemetry_config.clone(),
+                http_metrics.clone(),
             ))
             .wrap(Logger::default())
             .service(
@@ -589,6 +602,7 @@ async fn main() -> std::io::Result<()> {
             .service(web::scope("/auth").route("/status", web::get().to(auth_status)))
             .service(web::scope("/admin").route("/dedup/stats", web::get().to(dedup_stats)))
             .route("/health", web::get().to(health_check))
+            .route("/metrics", web::get().to(metrics_endpoint))
     })
     .bind(&bind_address)?
     .run();
