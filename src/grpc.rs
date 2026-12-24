@@ -12,13 +12,24 @@ use tonic::{Request, Response, Status};
 pub struct CodeExecutionServiceImpl {
     executor: Arc<CodeExecutor>,
     start_time: Instant,
+    telemetry_config: Arc<crate::telemetry::config::TelemetryConfig>,
 }
 
 impl CodeExecutionServiceImpl {
+    #[allow(dead_code)]
     pub fn new(executor: Arc<CodeExecutor>, _auth_service: Option<Arc<()>>) -> Self {
+        Self::new_with_telemetry(executor, None, Arc::new(Default::default()))
+    }
+
+    pub fn new_with_telemetry(
+        executor: Arc<CodeExecutor>,
+        _auth_service: Option<Arc<()>>,
+        telemetry_config: Arc<crate::telemetry::config::TelemetryConfig>,
+    ) -> Self {
         Self {
             executor,
             start_time: Instant::now(),
+            telemetry_config,
         }
     }
 }
@@ -29,173 +40,216 @@ impl CodeExecutionServiceTrait for CodeExecutionServiceImpl {
         &self,
         request: Request<ExecuteCodeRequest>,
     ) -> Result<Response<ExecuteCodeResponse>, Status> {
-        // Check authentication first
-        let metadata = request.metadata();
-        let api_key = metadata.get("authorization");
-        if api_key.is_none() {
-            return Err(Status::unauthenticated("API Key not provided"));
-        }
+        let metadata_for_tel = request.metadata().clone();
+        let metadata = metadata_for_tel.clone();
+        let config = Arc::clone(&self.telemetry_config);
+        let executor = Arc::clone(&self.executor);
 
-        // Validate API key
-        let provided_key = api_key.unwrap().to_str().unwrap_or("");
-        let api_keys_str = std::env::var("API_KEYS").unwrap_or_else(|_| "default-key".to_string());
-        let valid_keys = api_keys_str
-            .split(',')
-            .map(|s| s.trim())
-            .collect::<Vec<_>>();
+        crate::telemetry::grpc::trace_grpc_request(
+            &config,
+            "/isobox.CodeExecutionService/ExecuteCode",
+            &metadata_for_tel,
+            async move {
+                // Check authentication first
+                let api_key = metadata.get("authorization");
+                if api_key.is_none() {
+                    crate::telemetry::request::record_refusal("missing_credentials");
+                    return Err(Status::unauthenticated("API Key not provided"));
+                }
 
-        if !valid_keys.contains(&provided_key) {
-            return Err(Status::unauthenticated("Invalid API Key"));
-        }
+                // Validate API key
+                let provided_key = api_key.unwrap().to_str().unwrap_or("");
+                let api_keys_str =
+                    std::env::var("API_KEYS").unwrap_or_else(|_| "default-key".to_string());
+                let valid_keys = api_keys_str
+                    .split(',')
+                    .map(|s| s.trim())
+                    .collect::<Vec<_>>();
 
-        let req = request.into_inner();
-        log::info!("gRPC: Executing code in language: {}", req.language);
+                if !valid_keys.contains(&provided_key) {
+                    crate::telemetry::request::record_refusal("invalid_credentials");
+                    return Err(Status::unauthenticated("Invalid API Key"));
+                }
+                crate::telemetry::request::record_verified_caller_secret("apikey", provided_key);
 
-        // Convert proto request to internal request
-        let exec_request = ExecuteRequest {
-            language: req.language,
-            code: req.code,
-            test_cases: None, // gRPC doesn't support test cases yet
-        };
+                let req = request.into_inner();
+                log::info!("gRPC: Executing code in language: {}", req.language);
 
-        // Execute the code
-        match self.executor.execute(exec_request).await {
-            Ok(response) => {
-                let proto_response = ExecuteCodeResponse {
-                    stdout: response.stdout,
-                    stderr: response.stderr,
-                    exit_code: response.exit_code,
-                    time_taken: response.time_taken.unwrap_or(0.0),
-                    memory_used: response.memory_used.unwrap_or(0),
-                    status: if response.exit_code == 0 {
-                        ExecutionStatus::Success as i32
-                    } else {
-                        ExecutionStatus::RuntimeError as i32
-                    },
-                    error_message: String::new(),
+                // Convert proto request to internal request
+                let exec_request = ExecuteRequest {
+                    language: req.language,
+                    code: req.code,
+                    test_cases: None, // gRPC doesn't support test cases yet
                 };
 
-                Ok(Response::new(proto_response))
-            }
-            Err(e) => {
-                let status = match e {
-                    crate::executor::ExecutionError::UnsupportedLanguage(_) => {
-                        ExecutionStatus::UnsupportedLanguage as i32
+                // Execute the code
+                match executor.execute(exec_request).await {
+                    Ok(response) => {
+                        let proto_response = ExecuteCodeResponse {
+                            stdout: response.stdout,
+                            stderr: response.stderr,
+                            exit_code: response.exit_code,
+                            time_taken: response.time_taken.unwrap_or(0.0),
+                            memory_used: response.memory_used.unwrap_or(0),
+                            status: if response.exit_code == 0 {
+                                ExecutionStatus::Success as i32
+                            } else {
+                                ExecutionStatus::RuntimeError as i32
+                            },
+                            error_message: String::new(),
+                        };
+
+                        Ok(Response::new(proto_response))
                     }
-                    crate::executor::ExecutionError::Timeout(_) => ExecutionStatus::Timeout as i32,
-                    _ => ExecutionStatus::InternalError as i32,
-                };
+                    Err(e) => {
+                        let status = match e {
+                            crate::executor::ExecutionError::UnsupportedLanguage(_) => {
+                                crate::telemetry::request::record_refusal("unsupported_language");
+                                ExecutionStatus::UnsupportedLanguage as i32
+                            }
+                            crate::executor::ExecutionError::Timeout(_) => {
+                                crate::telemetry::request::record_error("execution_timeout");
+                                ExecutionStatus::Timeout as i32
+                            }
+                            _ => {
+                                crate::telemetry::request::record_error("docker_execution_failed");
+                                ExecutionStatus::InternalError as i32
+                            }
+                        };
 
-                let proto_response = ExecuteCodeResponse {
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    exit_code: -1,
-                    time_taken: 0.0,
-                    memory_used: 0,
-                    status,
-                    error_message: e.to_string(),
-                };
+                        let proto_response = ExecuteCodeResponse {
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            exit_code: -1,
+                            time_taken: 0.0,
+                            memory_used: 0,
+                            status,
+                            error_message: e.to_string(),
+                        };
 
-                Ok(Response::new(proto_response))
-            }
-        }
+                        Ok(Response::new(proto_response))
+                    }
+                }
+            },
+        )
+        .await
     }
 
     async fn health_check(
         &self,
-        _request: Request<HealthCheckRequest>,
+        request: Request<HealthCheckRequest>,
     ) -> Result<Response<HealthCheckResponse>, Status> {
+        let metadata = request.metadata().clone();
+        let config = Arc::clone(&self.telemetry_config);
         let uptime = self.start_time.elapsed().as_secs();
 
-        let response = HealthCheckResponse {
-            status: "healthy".to_string(),
-            service: "isobox".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            uptime_seconds: uptime,
-        };
+        crate::telemetry::grpc::trace_grpc_request(
+            &config,
+            "/isobox.CodeExecutionService/HealthCheck",
+            &metadata,
+            async move {
+                let response = HealthCheckResponse {
+                    status: "healthy".to_string(),
+                    service: "isobox".to_string(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    uptime_seconds: uptime,
+                };
 
-        Ok(Response::new(response))
+                Ok(Response::new(response))
+            },
+        )
+        .await
     }
 
     async fn get_supported_languages(
         &self,
-        _request: Request<GetSupportedLanguagesRequest>,
+        request: Request<GetSupportedLanguagesRequest>,
     ) -> Result<Response<GetSupportedLanguagesResponse>, Status> {
-        // Define supported languages
-        let languages = vec![
-            LanguageInfo {
-                name: "python".to_string(),
-                display_name: "Python".to_string(),
-                docker_image: "python:3.11-slim".to_string(),
-                requires_compilation: false,
-                file_extensions: vec!["py".to_string()],
-            },
-            LanguageInfo {
-                name: "node".to_string(),
-                display_name: "Node.js".to_string(),
-                docker_image: "node:18-slim".to_string(),
-                requires_compilation: false,
-                file_extensions: vec!["js".to_string()],
-            },
-            LanguageInfo {
-                name: "rust".to_string(),
-                display_name: "Rust".to_string(),
-                docker_image: "rust:1.70-slim".to_string(),
-                requires_compilation: true,
-                file_extensions: vec!["rs".to_string()],
-            },
-            LanguageInfo {
-                name: "go".to_string(),
-                display_name: "Go".to_string(),
-                docker_image: "golang:1.21".to_string(),
-                requires_compilation: true,
-                file_extensions: vec!["go".to_string()],
-            },
-            LanguageInfo {
-                name: "cpp".to_string(),
-                display_name: "C++".to_string(),
-                docker_image: "gcc:latest".to_string(),
-                requires_compilation: true,
-                file_extensions: vec!["cpp".to_string(), "cc".to_string()],
-            },
-            LanguageInfo {
-                name: "java".to_string(),
-                display_name: "Java".to_string(),
-                docker_image: "openjdk:17-slim".to_string(),
-                requires_compilation: true,
-                file_extensions: vec!["java".to_string()],
-            },
-            LanguageInfo {
-                name: "csharp".to_string(),
-                display_name: "C#".to_string(),
-                docker_image: "mcr.microsoft.com/dotnet/sdk:7.0".to_string(),
-                requires_compilation: true,
-                file_extensions: vec!["cs".to_string()],
-            },
-            LanguageInfo {
-                name: "php".to_string(),
-                display_name: "PHP".to_string(),
-                docker_image: "php:8.2-cli".to_string(),
-                requires_compilation: false,
-                file_extensions: vec!["php".to_string()],
-            },
-            LanguageInfo {
-                name: "ruby".to_string(),
-                display_name: "Ruby".to_string(),
-                docker_image: "ruby:3.2-slim".to_string(),
-                requires_compilation: false,
-                file_extensions: vec!["rb".to_string()],
-            },
-            LanguageInfo {
-                name: "bash".to_string(),
-                display_name: "Bash".to_string(),
-                docker_image: "ubuntu:22.04".to_string(),
-                requires_compilation: false,
-                file_extensions: vec!["sh".to_string()],
-            },
-        ];
+        let metadata = request.metadata().clone();
+        let config = Arc::clone(&self.telemetry_config);
+        crate::telemetry::grpc::trace_grpc_request(
+            &config,
+            "/isobox.CodeExecutionService/GetSupportedLanguages",
+            &metadata,
+            async move {
+                // Define supported languages
+                let languages = vec![
+                    LanguageInfo {
+                        name: "python".to_string(),
+                        display_name: "Python".to_string(),
+                        docker_image: "python:3.11-slim".to_string(),
+                        requires_compilation: false,
+                        file_extensions: vec!["py".to_string()],
+                    },
+                    LanguageInfo {
+                        name: "node".to_string(),
+                        display_name: "Node.js".to_string(),
+                        docker_image: "node:18-slim".to_string(),
+                        requires_compilation: false,
+                        file_extensions: vec!["js".to_string()],
+                    },
+                    LanguageInfo {
+                        name: "rust".to_string(),
+                        display_name: "Rust".to_string(),
+                        docker_image: "rust:1.70-slim".to_string(),
+                        requires_compilation: true,
+                        file_extensions: vec!["rs".to_string()],
+                    },
+                    LanguageInfo {
+                        name: "go".to_string(),
+                        display_name: "Go".to_string(),
+                        docker_image: "golang:1.21".to_string(),
+                        requires_compilation: true,
+                        file_extensions: vec!["go".to_string()],
+                    },
+                    LanguageInfo {
+                        name: "cpp".to_string(),
+                        display_name: "C++".to_string(),
+                        docker_image: "gcc:latest".to_string(),
+                        requires_compilation: true,
+                        file_extensions: vec!["cpp".to_string(), "cc".to_string()],
+                    },
+                    LanguageInfo {
+                        name: "java".to_string(),
+                        display_name: "Java".to_string(),
+                        docker_image: "openjdk:17-slim".to_string(),
+                        requires_compilation: true,
+                        file_extensions: vec!["java".to_string()],
+                    },
+                    LanguageInfo {
+                        name: "csharp".to_string(),
+                        display_name: "C#".to_string(),
+                        docker_image: "mcr.microsoft.com/dotnet/sdk:7.0".to_string(),
+                        requires_compilation: true,
+                        file_extensions: vec!["cs".to_string()],
+                    },
+                    LanguageInfo {
+                        name: "php".to_string(),
+                        display_name: "PHP".to_string(),
+                        docker_image: "php:8.2-cli".to_string(),
+                        requires_compilation: false,
+                        file_extensions: vec!["php".to_string()],
+                    },
+                    LanguageInfo {
+                        name: "ruby".to_string(),
+                        display_name: "Ruby".to_string(),
+                        docker_image: "ruby:3.2-slim".to_string(),
+                        requires_compilation: false,
+                        file_extensions: vec!["rb".to_string()],
+                    },
+                    LanguageInfo {
+                        name: "bash".to_string(),
+                        display_name: "Bash".to_string(),
+                        docker_image: "ubuntu:22.04".to_string(),
+                        requires_compilation: false,
+                        file_extensions: vec!["sh".to_string()],
+                    },
+                ];
 
-        let response = GetSupportedLanguagesResponse { languages };
-        Ok(Response::new(response))
+                let response = GetSupportedLanguagesResponse { languages };
+                Ok(Response::new(response))
+            },
+        )
+        .await
     }
 }

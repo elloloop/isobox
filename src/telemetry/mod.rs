@@ -1,4 +1,7 @@
 pub mod config;
+pub mod grpc;
+pub mod http;
+pub mod request;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -160,7 +163,7 @@ impl SdkLogExporter for ThrottledLogExporter {
 }
 
 pub struct TelemetryGuard {
-    config: TelemetryConfig,
+    config: Arc<TelemetryConfig>,
     tracer_provider: Option<SdkTracerProvider>,
     meter_provider: Option<SdkMeterProvider>,
     logger_provider: Option<SdkLoggerProvider>,
@@ -170,6 +173,10 @@ pub struct TelemetryGuard {
 impl TelemetryGuard {
     pub fn config(&self) -> &TelemetryConfig {
         &self.config
+    }
+
+    pub fn config_arc(&self) -> Arc<TelemetryConfig> {
+        Arc::clone(&self.config)
     }
 
     pub fn throttle(&self) -> &Arc<ErrorThrottle> {
@@ -306,6 +313,7 @@ pub fn init_with_config(
         install_subscriber(&config, tracer_provider.as_ref(), logger_provider.as_ref());
     }
 
+    let config = Arc::new(config);
     Ok(TelemetryGuard {
         config,
         tracer_provider,
@@ -359,11 +367,11 @@ fn headers_to_map(headers: &[(String, String)]) -> HashMap<String, String> {
 }
 
 fn build_tonic_metadata(headers: &[(String, String)]) -> MetadataMap {
-    let mut header_map = http::HeaderMap::new();
+    let mut header_map = ::http::HeaderMap::new();
     for (k, v) in headers {
         if let (Ok(name), Ok(val)) = (
-            http::header::HeaderName::from_bytes(k.as_bytes()),
-            http::header::HeaderValue::from_str(v),
+            ::http::header::HeaderName::from_bytes(k.as_bytes()),
+            ::http::header::HeaderValue::from_str(v),
         ) {
             header_map.insert(name, val);
         }

@@ -8,6 +8,7 @@ use crate::grpc::CodeExecutionServiceImpl;
 use actix_web::middleware::Logger;
 use actix_web::{web, App, HttpRequest, HttpResponse, HttpServer, Result};
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
+use tracing::Instrument;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -72,9 +73,12 @@ async fn authenticate_request(request: &HttpRequest) -> Result<(), HttpResponse>
 }
 
 fn authenticate_apikey(request: &HttpRequest) -> Result<(), HttpResponse> {
+    let _span = tracing::info_span!(target: "isobox::auth", "auth.verify", auth.scheme = "apikey")
+        .entered();
     // Get API key from header
     let api_key = request.headers().get("X-API-Key");
     if api_key.is_none() {
+        telemetry::request::record_refusal("missing_credentials");
         return Err(HttpResponse::Unauthorized().json(serde_json::json!({
             "error": "API Key not provided",
             "message": "Please provide an X-API-Key header"
@@ -90,53 +94,73 @@ fn authenticate_apikey(request: &HttpRequest) -> Result<(), HttpResponse> {
         .collect::<Vec<_>>();
 
     if !valid_keys.contains(&provided_key) {
+        telemetry::request::record_refusal("invalid_credentials");
         return Err(HttpResponse::Unauthorized().json(serde_json::json!({
             "error": "Invalid API Key",
             "message": "The provided API key is not valid"
         })));
     }
 
+    telemetry::request::record_verified_caller_secret("apikey", provided_key);
     Ok(())
 }
 
 async fn authenticate_jwt(request: &HttpRequest) -> Result<(), HttpResponse> {
-    // Get JWT token from Authorization header
-    let auth_header = request.headers().get("Authorization");
-    if auth_header.is_none() {
-        return Err(HttpResponse::Unauthorized().json(serde_json::json!({
-            "error": "Authorization header not provided",
-            "message": "Please provide an Authorization header with Bearer token"
-        })));
+    let span = tracing::info_span!(target: "isobox::auth", "auth.verify", auth.scheme = "jwt");
+    async move {
+        // Get JWT token from Authorization header
+        let auth_header = request.headers().get("Authorization");
+        if auth_header.is_none() {
+            telemetry::request::record_refusal("missing_credentials");
+            return Err(HttpResponse::Unauthorized().json(serde_json::json!({
+                "error": "Authorization header not provided",
+                "message": "Please provide an Authorization header with Bearer token"
+            })));
+        }
+
+        let auth_value = auth_header.unwrap().to_str().unwrap_or("");
+        if !auth_value.starts_with("Bearer ") {
+            telemetry::request::record_refusal("missing_credentials");
+            return Err(HttpResponse::Unauthorized().json(serde_json::json!({
+                "error": "Invalid Authorization header format",
+                "message": "Authorization header must start with 'Bearer '"
+            })));
+        }
+
+        let token = &auth_value[7..]; // Remove "Bearer " prefix
+
+        // Get JWT configuration from environment
+        let issuer_url = std::env::var("JWT_ISSUER_URL").unwrap_or_default();
+        let audience = std::env::var("JWT_AUDIENCE").unwrap_or_default();
+
+        // Validate JWT token
+        match validate_jwt_token(token, &issuer_url, &audience).await {
+            Ok(sub) => {
+                if let Some(sub) = sub {
+                    telemetry::request::record_verified_caller_id(&sub);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                telemetry::request::record_refusal("invalid_credentials");
+                Err(HttpResponse::Unauthorized().json(serde_json::json!({
+                    "error": "Invalid JWT token",
+                    "message": e
+                })))
+            }
+        }
     }
-
-    let auth_value = auth_header.unwrap().to_str().unwrap_or("");
-    if !auth_value.starts_with("Bearer ") {
-        return Err(HttpResponse::Unauthorized().json(serde_json::json!({
-            "error": "Invalid Authorization header format",
-            "message": "Authorization header must start with 'Bearer '"
-        })));
-    }
-
-    let token = &auth_value[7..]; // Remove "Bearer " prefix
-
-    // Get JWT configuration from environment
-    let issuer_url = std::env::var("JWT_ISSUER_URL").unwrap_or_default();
-    let audience = std::env::var("JWT_AUDIENCE").unwrap_or_default();
-
-    // Validate JWT token
-    match validate_jwt_token(token, &issuer_url, &audience).await {
-        Ok(_) => Ok(()),
-        Err(e) => Err(HttpResponse::Unauthorized().json(serde_json::json!({
-            "error": "Invalid JWT token",
-            "message": e
-        }))),
-    }
+    .instrument(span)
+    .await
 }
 
 async fn authenticate_oauth2(request: &HttpRequest) -> Result<(), HttpResponse> {
+    let _span = tracing::info_span!(target: "isobox::auth", "auth.verify", auth.scheme = "oauth2")
+        .entered();
     // Get OAuth2 token from Authorization header
     let auth_header = request.headers().get("Authorization");
     if auth_header.is_none() {
+        telemetry::request::record_refusal("missing_credentials");
         return Err(HttpResponse::Unauthorized().json(serde_json::json!({
             "error": "Authorization header not provided",
             "message": "Please provide an Authorization header with Bearer token"
@@ -145,6 +169,7 @@ async fn authenticate_oauth2(request: &HttpRequest) -> Result<(), HttpResponse> 
 
     let auth_value = auth_header.unwrap().to_str().unwrap_or("");
     if !auth_value.starts_with("Bearer ") {
+        telemetry::request::record_refusal("missing_credentials");
         return Err(HttpResponse::Unauthorized().json(serde_json::json!({
             "error": "Invalid Authorization header format",
             "message": "Authorization header must start with 'Bearer '"
@@ -163,6 +188,7 @@ async fn authenticate_oauth2(request: &HttpRequest) -> Result<(), HttpResponse> 
     if provider == "firebase" {
         // Simple validation - in production, you would verify the token with Firebase
         if token.is_empty() || token == "invalid-firebase-token-123" {
+            telemetry::request::record_refusal("invalid_credentials");
             return Err(HttpResponse::Unauthorized().json(serde_json::json!({
                 "error": "Invalid OAuth2 token",
                 "message": "The provided Firebase token is not valid"
@@ -173,10 +199,12 @@ async fn authenticate_oauth2(request: &HttpRequest) -> Result<(), HttpResponse> 
         if token.starts_with("mock-firebase-token-")
             || (!token.starts_with("invalid-") && !token.is_empty())
         {
+            telemetry::request::record_verified_caller_secret("oauth2", token);
             return Ok(());
         }
     }
 
+    telemetry::request::record_refusal("invalid_credentials");
     // For other providers, you would implement proper OAuth2 validation
     Err(HttpResponse::Unauthorized().json(serde_json::json!({
         "error": "OAuth2 authentication not implemented for provider",
@@ -184,7 +212,11 @@ async fn authenticate_oauth2(request: &HttpRequest) -> Result<(), HttpResponse> 
     })))
 }
 
-async fn validate_jwt_token(token: &str, issuer_url: &str, audience: &str) -> Result<(), String> {
+async fn validate_jwt_token(
+    token: &str,
+    issuer_url: &str,
+    audience: &str,
+) -> Result<Option<String>, String> {
     if issuer_url.is_empty() || audience.is_empty() {
         return Err("JWT configuration incomplete".to_string());
     }
@@ -194,15 +226,29 @@ async fn validate_jwt_token(token: &str, issuer_url: &str, audience: &str) -> Re
 
     let kid = header.kid.ok_or("No key ID (kid) found in JWT header")?;
 
-    // Fetch public keys from Google's endpoint
-    let public_keys_url =
-        "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
-    let client = reqwest::Client::new();
-    let response = client
-        .get(public_keys_url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch public keys: {e}"))?;
+    // Fetch public keys from configured JWKS endpoint (default Google x509 certs)
+    let public_keys_url = std::env::var("JWT_PUBLIC_KEY_URL").unwrap_or_else(|_| {
+        "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com"
+            .to_string()
+    });
+    let jwks_span = tracing::info_span!(
+        target: "isobox::outbound",
+        "http.jwks_fetch",
+        otel.kind = "client",
+        url.sanitized = %telemetry::request::sanitize_url_label(&public_keys_url),
+    );
+    let response = async {
+        let mut req_headers = reqwest::header::HeaderMap::new();
+        telemetry::request::inject_reqwest_headers(&mut req_headers);
+        reqwest::Client::new()
+            .get(&public_keys_url)
+            .headers(req_headers)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to fetch public keys: {e}"))
+    }
+    .instrument(jwks_span)
+    .await?;
 
     let keys_data: HashMap<String, String> = response
         .json()
@@ -225,8 +271,43 @@ async fn validate_jwt_token(token: &str, issuer_url: &str, audience: &str) -> Re
             .map_err(|e| format!("Failed to create decoding key: {e}"))?,
         &validation,
     ) {
-        Ok(_) => Ok(()),
+        Ok(data) => Ok(data
+            .claims
+            .get("sub")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)),
         Err(e) => Err(format!("JWT validation failed: {e}")),
+    }
+}
+
+fn execution_error_cause(err: &crate::executor::ExecutionError) -> &'static str {
+    match err {
+        crate::executor::ExecutionError::UnsupportedLanguage(_) => "unsupported_language",
+        crate::executor::ExecutionError::Timeout(_) => "execution_timeout",
+        crate::executor::ExecutionError::TempDirectoryCreation(_)
+        | crate::executor::ExecutionError::FileWrite(_) => "workspace_io_failed",
+        crate::executor::ExecutionError::Execution(_) => "docker_execution_failed",
+        crate::executor::ExecutionError::TaskJoin(_) => "task_join_failed",
+    }
+}
+
+async fn run_http_execution(
+    executor: &CodeExecutor,
+    execute_request: ExecuteRequest,
+) -> HttpResponse {
+    match executor.execute(execute_request).await {
+        Ok(response) => HttpResponse::Ok().json(response),
+        Err(e) => {
+            if matches!(e, crate::executor::ExecutionError::UnsupportedLanguage(_)) {
+                telemetry::request::record_refusal("unsupported_language");
+            } else {
+                telemetry::request::record_error(execution_error_cause(&e));
+            }
+            HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "Execution failed",
+                "message": e.to_string()
+            }))
+        }
     }
 }
 
@@ -240,15 +321,7 @@ async fn execute_code(
         return Ok(response);
     }
 
-    let result = executor.execute(request.into_inner()).await;
-
-    match result {
-        Ok(response) => Ok(HttpResponse::Ok().json(response)),
-        Err(e) => Ok(HttpResponse::InternalServerError().json(serde_json::json!({
-            "error": "Execution failed",
-            "message": e.to_string()
-        }))),
-    }
+    Ok(run_http_execution(&executor, request.into_inner()).await)
 }
 
 async fn health_check() -> Result<HttpResponse> {
@@ -275,6 +348,9 @@ async fn auth_status(_request: HttpRequest) -> Result<HttpResponse> {
 }
 
 async fn dedup_stats(_executor: web::Data<Arc<CodeExecutor>>) -> Result<HttpResponse> {
+    let _span =
+        tracing::info_span!(target: "isobox::cache", "cache.dedup_lookup", cache.backend = "none")
+            .entered();
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "dedup_enabled": false,
         "message": "Deduplication not implemented in simplified version"
@@ -297,14 +373,7 @@ async fn execute_with_test_cases(
         test_cases: Some(request.test_cases.clone()),
     };
 
-    let result = executor.execute(execute_request).await;
-    match result {
-        Ok(response) => Ok(HttpResponse::Ok().json(response)),
-        Err(e) => Ok(HttpResponse::InternalServerError().json(serde_json::json!({
-            "error": "Execution failed",
-            "message": e.to_string()
-        }))),
-    }
+    Ok(run_http_execution(&executor, execute_request).await)
 }
 
 async fn execute_with_test_files(
@@ -336,14 +405,7 @@ async fn execute_with_test_files(
         test_cases: Some(test_cases),
     };
 
-    let result = executor.execute(execute_request).await;
-    match result {
-        Ok(response) => Ok(HttpResponse::Ok().json(response)),
-        Err(e) => Ok(HttpResponse::InternalServerError().json(serde_json::json!({
-            "error": "Execution failed",
-            "message": e.to_string()
-        }))),
-    }
+    Ok(run_http_execution(&executor, execute_request).await)
 }
 
 async fn execute_with_test_urls(
@@ -370,6 +432,7 @@ async fn execute_with_test_urls(
                 });
             }
             Err(e) => {
+                telemetry::request::record_refusal("test_case_download_failed");
                 return Ok(HttpResponse::BadRequest().json(serde_json::json!({
                     "error": "Failed to download test case",
                     "message": format!("Failed to download {}: {}", test_url.url, e)
@@ -384,20 +447,30 @@ async fn execute_with_test_urls(
         test_cases: Some(test_cases),
     };
 
-    let result = executor.execute(execute_request).await;
-    match result {
-        Ok(response) => Ok(HttpResponse::Ok().json(response)),
-        Err(e) => Ok(HttpResponse::InternalServerError().json(serde_json::json!({
-            "error": "Execution failed",
-            "message": e.to_string()
-        }))),
-    }
+    Ok(run_http_execution(&executor, execute_request).await)
 }
 
 async fn download_test_case(url: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let response = reqwest::get(url).await?;
-    let content = response.text().await?;
-    Ok(content)
+    let span = tracing::info_span!(
+        target: "isobox::outbound",
+        "http.download_test_case",
+        otel.kind = "client",
+        url.sanitized = %telemetry::request::sanitize_url_label(url),
+    );
+    async move {
+        let mut req_headers = reqwest::header::HeaderMap::new();
+        telemetry::request::inject_reqwest_headers(&mut req_headers);
+        let response = reqwest::Client::new()
+            .get(url)
+            .headers(req_headers)
+            .send()
+            .await?
+            .error_for_status()?;
+        let content = response.text().await?;
+        Ok(content)
+    }
+    .instrument(span)
+    .await
 }
 
 #[actix_web::main]
@@ -471,8 +544,14 @@ async fn main() -> std::io::Result<()> {
     log::info!("HTTP server starting on {bind_address}");
     log::info!("gRPC server starting on {grpc_address}");
 
-    // Create gRPC service without authentication for now
-    let grpc_service = CodeExecutionServiceImpl::new(executor.clone(), None);
+    let telemetry_config = telemetry_guard.config_arc();
+
+    // Create gRPC service
+    let grpc_service = CodeExecutionServiceImpl::new_with_telemetry(
+        executor.clone(),
+        None,
+        telemetry_config.clone(),
+    );
 
     // Start gRPC server in a separate task
     let grpc_service_clone = grpc_service.clone();
@@ -486,9 +565,13 @@ async fn main() -> std::io::Result<()> {
     });
 
     // Start HTTP server
+    let http_telemetry_config = telemetry_config.clone();
     let http_handle = HttpServer::new(move || {
         App::new()
             .app_data(web::Data::new(executor.clone()))
+            .wrap(telemetry::http::OtelHttpMiddleware::new(
+                http_telemetry_config.clone(),
+            ))
             .wrap(Logger::default())
             .service(
                 web::scope("/api/v1")
