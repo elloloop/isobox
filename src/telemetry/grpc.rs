@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Instant;
 
 use tonic::metadata::MetadataMap;
@@ -6,6 +7,7 @@ use tonic::{Code, Response, Status};
 use tracing::Instrument;
 
 use super::config::TelemetryConfig;
+use super::metrics::TelemetryMetrics;
 use super::request::{finish_request, start_request_span, with_request_telemetry};
 
 const PROPAGATION_META: [&str; 5] = [
@@ -72,6 +74,7 @@ fn is_grpc_server_fault(code: Code) -> bool {
 #[allow(clippy::result_large_err)]
 pub async fn trace_grpc_request<T, F>(
     config: &TelemetryConfig,
+    metrics: Option<&Arc<TelemetryMetrics>>,
     rpc_method: &str,
     metadata: &MetadataMap,
     fut: F,
@@ -83,27 +86,46 @@ where
     let headers = extract_safe_metadata(metadata);
     let (span, req_tel) = start_request_span(config, "grpc", rpc_method, &headers);
     let span_for_logs = span.clone();
+    let metrics = metrics.map(Arc::clone);
 
     with_request_telemetry(
         req_tel.clone(),
         async move {
             let res = fut.await;
-            let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let elapsed_secs = start.elapsed().as_secs_f64();
+            let duration_ms = elapsed_secs * 1000.0;
             match res {
                 Ok(resp) => {
-                    finish_request(&span_for_logs, &req_tel, "OK", duration_ms, None, false);
+                    if let Some(ref m) = metrics {
+                        m.record_request("grpc", rpc_method, "OK", elapsed_secs);
+                    }
+                    if let Some(reason) =
+                        finish_request(&span_for_logs, &req_tel, "OK", duration_ms, None, false)
+                    {
+                        if let Some(ref m) = metrics {
+                            m.record_refusal("grpc", rpc_method, reason);
+                        }
+                    }
                     Ok(resp)
                 }
                 Err(status) => {
                     let code = status.code();
-                    finish_request(
+                    let label = grpc_code_label(code);
+                    if let Some(ref m) = metrics {
+                        m.record_request("grpc", rpc_method, label, elapsed_secs);
+                    }
+                    if let Some(reason) = finish_request(
                         &span_for_logs,
                         &req_tel,
-                        grpc_code_label(code),
+                        label,
                         duration_ms,
                         default_grpc_refusal(code),
                         is_grpc_server_fault(code),
-                    );
+                    ) {
+                        if let Some(ref m) = metrics {
+                            m.record_refusal("grpc", rpc_method, reason);
+                        }
+                    }
                     Err(status)
                 }
             }

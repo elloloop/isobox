@@ -13,23 +13,26 @@ pub struct CodeExecutionServiceImpl {
     executor: Arc<CodeExecutor>,
     start_time: Instant,
     telemetry_config: Arc<crate::telemetry::config::TelemetryConfig>,
+    metrics: Option<Arc<crate::telemetry::metrics::TelemetryMetrics>>,
 }
 
 impl CodeExecutionServiceImpl {
     #[allow(dead_code)]
     pub fn new(executor: Arc<CodeExecutor>, _auth_service: Option<Arc<()>>) -> Self {
-        Self::new_with_telemetry(executor, None, Arc::new(Default::default()))
+        Self::new_with_telemetry(executor, None, Arc::new(Default::default()), None)
     }
 
     pub fn new_with_telemetry(
         executor: Arc<CodeExecutor>,
         _auth_service: Option<Arc<()>>,
         telemetry_config: Arc<crate::telemetry::config::TelemetryConfig>,
+        metrics: Option<Arc<crate::telemetry::metrics::TelemetryMetrics>>,
     ) -> Self {
         Self {
             executor,
             start_time: Instant::now(),
             telemetry_config,
+            metrics,
         }
     }
 }
@@ -43,10 +46,12 @@ impl CodeExecutionServiceTrait for CodeExecutionServiceImpl {
         let metadata_for_tel = request.metadata().clone();
         let metadata = metadata_for_tel.clone();
         let config = Arc::clone(&self.telemetry_config);
+        let metrics = self.metrics.clone();
         let executor = Arc::clone(&self.executor);
 
         crate::telemetry::grpc::trace_grpc_request(
             &config,
+            metrics.as_ref(),
             "/isobox.CodeExecutionService/ExecuteCode",
             &metadata_for_tel,
             async move {
@@ -141,10 +146,12 @@ impl CodeExecutionServiceTrait for CodeExecutionServiceImpl {
     ) -> Result<Response<HealthCheckResponse>, Status> {
         let metadata = request.metadata().clone();
         let config = Arc::clone(&self.telemetry_config);
+        let metrics = self.metrics.clone();
         let uptime = self.start_time.elapsed().as_secs();
 
         crate::telemetry::grpc::trace_grpc_request(
             &config,
+            metrics.as_ref(),
             "/isobox.CodeExecutionService/HealthCheck",
             &metadata,
             async move {
@@ -167,8 +174,10 @@ impl CodeExecutionServiceTrait for CodeExecutionServiceImpl {
     ) -> Result<Response<GetSupportedLanguagesResponse>, Status> {
         let metadata = request.metadata().clone();
         let config = Arc::clone(&self.telemetry_config);
+        let metrics = self.metrics.clone();
         crate::telemetry::grpc::trace_grpc_request(
             &config,
+            metrics.as_ref(),
             "/isobox.CodeExecutionService/GetSupportedLanguages",
             &metadata,
             async move {

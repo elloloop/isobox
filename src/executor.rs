@@ -867,6 +867,7 @@ impl DockerExecutor {
 pub struct CodeExecutor {
     language_registry: LanguageRegistry,
     resource_limits: ResourceLimits,
+    metrics: Option<std::sync::Arc<crate::telemetry::metrics::TelemetryMetrics>>,
 }
 
 impl CodeExecutor {
@@ -878,25 +879,41 @@ impl CodeExecutor {
         Self {
             language_registry: LanguageRegistry::new(),
             resource_limits,
+            metrics: None,
         }
+    }
+
+    pub fn with_metrics(
+        mut self,
+        metrics: std::sync::Arc<crate::telemetry::metrics::TelemetryMetrics>,
+    ) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     pub async fn execute(
         &self,
         request: ExecuteRequest,
     ) -> Result<ExecuteResponse, ExecutionError> {
+        let start = std::time::Instant::now();
+        let config_opt = self
+            .language_registry
+            .get_language_config(&request.language);
+        let metric_lang = if config_opt.is_some() {
+            request.language.to_ascii_lowercase()
+        } else {
+            "unsupported".to_string()
+        };
         let test_case_count = request.test_cases.as_ref().map_or(0, |t| t.len()) as u64;
         let span = tracing::info_span!(
             target: "isobox::executor",
             "executor.execute",
-            code.language = %request.language,
+            code.language = %metric_lang,
             execution.test_case_count = test_case_count,
         );
-        tracing::Instrument::instrument(
+        let result = tracing::Instrument::instrument(
             async move {
-                let config = self
-                    .language_registry
-                    .get_language_config(&request.language)
+                let config = config_opt
                     .ok_or_else(|| ExecutionError::UnsupportedLanguage(request.language.clone()))?;
 
                 // Generate unique job ID
@@ -926,7 +943,20 @@ impl CodeExecutor {
             },
             span,
         )
-        .await
+        .await;
+
+        if let Some(ref metrics) = self.metrics {
+            let outcome = match &result {
+                Ok(resp) if resp.exit_code == 0 => "success",
+                Ok(_) => "runtime_error",
+                Err(ExecutionError::UnsupportedLanguage(_)) => "unsupported_language",
+                Err(ExecutionError::Timeout(_)) => "timeout",
+                Err(_) => "internal_error",
+            };
+            metrics.record_execution(&metric_lang, outcome, start.elapsed().as_secs_f64());
+        }
+
+        result
     }
 
     async fn execute_with_test_cases(

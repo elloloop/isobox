@@ -9,16 +9,18 @@ use futures::future::LocalBoxFuture;
 use tracing::Instrument;
 
 use super::config::TelemetryConfig;
+use super::metrics::TelemetryMetrics;
 use super::request::{finish_request, start_request_span, with_request_telemetry};
 
 #[derive(Clone)]
 pub struct OtelHttpMiddleware {
     config: Arc<TelemetryConfig>,
+    metrics: Arc<TelemetryMetrics>,
 }
 
 impl OtelHttpMiddleware {
-    pub fn new(config: Arc<TelemetryConfig>) -> Self {
-        Self { config }
+    pub fn new(config: Arc<TelemetryConfig>, metrics: Arc<TelemetryMetrics>) -> Self {
+        Self { config, metrics }
     }
 }
 
@@ -37,6 +39,7 @@ where
         ready(Ok(OtelHttpService {
             service: Rc::new(service),
             config: Arc::clone(&self.config),
+            metrics: Arc::clone(&self.metrics),
         }))
     }
 }
@@ -44,6 +47,7 @@ where
 pub struct OtelHttpService<S> {
     service: Rc<S>,
     config: Arc<TelemetryConfig>,
+    metrics: Arc<TelemetryMetrics>,
 }
 
 const PROPAGATION_HEADERS: [&str; 5] = [
@@ -87,45 +91,51 @@ where
 
     fn call(&self, req: ServiceRequest) -> Self::Future {
         let start = Instant::now();
-        let route = req
-            .match_pattern()
-            .unwrap_or_else(|| req.path().to_string());
-        let method_label = format!("{} {}", req.method(), route);
+        let route = req.match_pattern().unwrap_or_else(|| "OTHER".to_string());
+        let method_label = format!("{} {route}", req.method());
         let headers = extract_safe_headers(&req);
         let (span, req_tel) = start_request_span(&self.config, "http", &method_label, &headers);
         let fut = self.service.call(req);
         let span_for_logs = span.clone();
+        let metrics = Arc::clone(&self.metrics);
 
         Box::pin(with_request_telemetry(
             req_tel.clone(),
             async move {
                 let res = fut.await;
-                let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+                let elapsed_secs = start.elapsed().as_secs_f64();
+                let duration_ms = elapsed_secs * 1000.0;
                 match res {
                     Ok(service_resp) => {
                         let status = service_resp.status().as_u16();
                         let code_str = status.to_string();
-                        finish_request(
+                        metrics.record_request("http", &method_label, &code_str, elapsed_secs);
+                        if let Some(reason) = finish_request(
                             &span_for_logs,
                             &req_tel,
                             &code_str,
                             duration_ms,
                             default_http_refusal(status),
                             status >= 500,
-                        );
+                        ) {
+                            metrics.record_refusal("http", &method_label, reason);
+                        }
                         Ok(service_resp)
                     }
                     Err(err) => {
                         let status = err.as_response_error().status_code().as_u16();
                         let code_str = status.to_string();
-                        finish_request(
+                        metrics.record_request("http", &method_label, &code_str, elapsed_secs);
+                        if let Some(reason) = finish_request(
                             &span_for_logs,
                             &req_tel,
                             &code_str,
                             duration_ms,
                             default_http_refusal(status),
                             status >= 500,
-                        );
+                        ) {
+                            metrics.record_refusal("http", &method_label, reason);
+                        }
                         Err(err)
                     }
                 }

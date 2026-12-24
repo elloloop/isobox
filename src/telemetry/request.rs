@@ -282,7 +282,7 @@ pub fn finish_request(
     duration_ms: f64,
     fallback_refusal: Option<&'static str>,
     is_server_fault: bool,
-) {
+) -> Option<&'static str> {
     let (
         method,
         request_id,
@@ -354,6 +354,8 @@ pub fn finish_request(
         verified_caller_ids = %verified_callers_csv,
         "request finished"
     );
+
+    refusal
 }
 
 #[cfg(test)]
